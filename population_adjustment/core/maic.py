@@ -180,6 +180,12 @@ class MAIC(PopulationAdjustmentMethod):
             self.weights_, self.beta_ = self._estimate_weights_frequentist(
                 X_ipd_scaled, X_target_scaled
             )
+            if (self.weighting_method == 'standard' and
+                    self._balance_residual(X_ipd_scaled, X_target_scaled, self.weights_) > self.BALANCE_TOL):
+                raise ValueError(
+                    "No overlap: the target means lie outside the convex hull of the IPD "
+                    "covariates; MAIC weights do not exist"
+                )
         else:  # Bayesian
             self.weights_, self.beta_ = self._estimate_weights_bayesian(
                 X_ipd_scaled, X_target_scaled
@@ -210,6 +216,14 @@ class MAIC(PopulationAdjustmentMethod):
         self._result = self.result_
 
         return self.result_
+
+    # Largest acceptable |weighted mean - target| on the standardised scale
+    BALANCE_TOL = 1e-5
+
+    @staticmethod
+    def _balance_residual(X: np.ndarray, target: np.ndarray, weights: np.ndarray) -> float:
+        w = weights / np.sum(weights)
+        return float(np.max(np.abs(w @ X - target)))
 
     def _estimate_weights_frequentist(
         self,
@@ -568,9 +582,17 @@ class MAIC(PopulationAdjustmentMethod):
                 X_boot_scaled = scaler.transform(X_boot)
 
                 # Use same weighting method
-                boot_weights, _ = self._estimate_weights_frequentist(
-                    X_boot_scaled, X_target_scaled
-                )
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore')
+                    boot_weights, _ = self._estimate_weights_frequentist(
+                        X_boot_scaled, X_target_scaled
+                    )
+
+                # No weights exist when the target lies outside the convex hull of the
+                # resample; the optimiser then stops short of the target. Such resamples
+                # are skipped instead of entering the SE with unbalanced weights.
+                if self._balance_residual(X_boot_scaled, X_target_scaled, boot_weights) > self.BALANCE_TOL:
+                    continue
 
                 # Calculate effect with bootstrap weights
                 y_boot = boot_data[outcome].values

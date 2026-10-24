@@ -94,6 +94,40 @@ def test_maic_weights_match_exact_solution():
     np.testing.assert_allclose(res.weights, w, rtol=1e-6, atol=1e-6)
 
 
+def _in_hull(X, t):
+    """Target strictly inside the convex hull of X (LP max-margin)."""
+    from scipy.optimize import linprog
+    n, p = X.shape
+    c = np.zeros(n + 1)
+    c[-1] = -1.0
+    A_eq = np.vstack([np.hstack([X.T, np.zeros((p, 1))]), np.hstack([np.ones((1, n)), [[0.0]]])])
+    res = linprog(c, A_ub=np.hstack([-np.eye(n), np.ones((n, 1))]), b_ub=np.zeros(n), A_eq=A_eq,
+                  b_eq=np.concatenate([t, [1.0]]), bounds=[(None, None)] * (n + 1), method='highs')
+    return res.status == 0 and -res.fun > 1e-12
+
+
+def test_maic_bootstrap_skips_resamples_without_solution():
+    """Resamples whose covariates cannot reach the target (outside the convex hull) have no
+    MAIC weights; they must be excluded, not averaged in as non-converged optimiser output."""
+    df = _data(seed=21, n=60)
+    X = df[COVS].to_numpy(float)
+    target = pd.DataFrame({'age': [np.quantile(X[:, 0], 0.93)], 'male': [0.75]})
+    tgt = target[COVS].to_numpy(float).ravel()
+    seed = 5
+    res = MAIC(random_state=seed).fit(df, target, COVS, 'y', 'trt', outcome_type='binary')
+    np.random.seed(seed)
+    effects, n_out = [], 0
+    for _ in range(500):
+        idx = np.random.choice(len(df), size=len(df), replace=True)
+        if not _in_hull(X[idx], tgt):
+            n_out += 1
+            continue
+        w = _maic_weights(X[idx], tgt)
+        effects.append(_weighted_rd(df['y'].to_numpy()[idx], df['trt'].to_numpy()[idx], w))
+    assert n_out > 0  # the scenario really contains resamples without a solution
+    assert res.standard_error == pytest.approx(np.std(effects), rel=1e-6, abs=1e-6)
+
+
 def _logit_mle(D, y):
     b = np.zeros(D.shape[1])
     for _ in range(100):
