@@ -152,7 +152,23 @@ class MAIC(PopulationAdjustmentMethod):
 
         # Extract covariate matrices
         X_ipd = ipd_data[covariates].values
-        X_target = aggregate_data[covariates].values.flatten()
+        X_target = aggregate_data[covariates].iloc[[0]].values.astype(float).flatten()
+
+        # Exponential-tilting weights can only reproduce a target mean that lies strictly
+        # inside the range of the IPD; otherwise no solution exists (no overlap).
+        x_min = X_ipd.min(axis=0)
+        x_max = X_ipd.max(axis=0)
+        outside = [c for c, t, lo, hi in zip(covariates, X_target, x_min, x_max)
+                   if not lo < t < hi]
+        if outside:
+            raise ValueError(
+                f"No overlap: target mean of {outside} lies outside the range of the IPD; "
+                "MAIC weights do not exist"
+            )
+
+        # Kept for the bootstrap, which must re-balance every resample to the same target
+        self._covariates = list(covariates)
+        self._X_target = X_target
 
         # Standardize covariates for numerical stability
         scaler = StandardScaler()
@@ -530,18 +546,16 @@ class MAIC(PopulationAdjustmentMethod):
         n = len(ipd_data)
         boot_effects = []
 
-        # Get covariates used in weighting
-        covariates = [col for col in ipd_data.columns
-                     if col not in [outcome, treatment]]
+        # Covariates and target stored during fit (not every non-outcome column:
+        # an ID or other extra column must not enter the weighting)
+        covariates = self._covariates
 
-        # Get target statistics (stored during fit)
+        # One fixed standardisation for the target and every resample, so each
+        # bootstrap replicate is balanced to the same target means
         X_ipd = ipd_data[covariates].values
         scaler = StandardScaler()
-        X_ipd_scaled = scaler.fit_transform(X_ipd)
-
-        # Reconstruct target from current weights
-        w_norm = self.weights_ / np.sum(self.weights_)
-        X_target_scaled = np.sum(X_ipd_scaled * w_norm[:, np.newaxis], axis=0)
+        scaler.fit(X_ipd)
+        X_target_scaled = scaler.transform(self._X_target.reshape(1, -1)).flatten()
 
         for _ in range(n_bootstrap):
             # Resample IPD data with replacement
@@ -551,7 +565,7 @@ class MAIC(PopulationAdjustmentMethod):
             try:
                 # Re-estimate weights on bootstrap sample
                 X_boot = boot_data[covariates].values
-                X_boot_scaled = scaler.fit_transform(X_boot)
+                X_boot_scaled = scaler.transform(X_boot)
 
                 # Use same weighting method
                 boot_weights, _ = self._estimate_weights_frequentist(
