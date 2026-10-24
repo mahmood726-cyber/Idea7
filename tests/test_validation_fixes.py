@@ -128,6 +128,16 @@ def test_maic_bootstrap_skips_resamples_without_solution():
     assert res.standard_error == pytest.approx(np.std(effects), rel=1e-6, abs=1e-6)
 
 
+def test_maic_default_tolerance_reaches_exact_weights():
+    """With the default tolerance the weights must match the exact solution closely even when
+    the target is far from the IPD means (large weights)."""
+    df = _data(seed=9)
+    target = pd.DataFrame({'age': [df['age'].mean() + 1.0 * df['age'].std(ddof=0)], 'male': [0.6]})
+    res = MAIC(random_state=1).fit(df, target, COVS, 'y', 'trt')
+    w = _maic_weights(df[COVS].to_numpy(float), target[COVS].to_numpy(float).ravel())
+    np.testing.assert_allclose(res.weights, w, rtol=1e-9, atol=1e-9)
+
+
 def _logit_mle(D, y):
     b = np.zeros(D.shape[1])
     for _ in range(100):

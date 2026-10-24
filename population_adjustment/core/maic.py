@@ -44,7 +44,8 @@ class MAIC(PopulationAdjustmentMethod):
     max_iter : int
         Maximum iterations for optimization (default: 1000)
     tol : float
-        Convergence tolerance (default: 1e-6)
+        Convergence tolerance (default: 1e-12; 1e-6 left weights up to ~1e-6
+        relative from the exact solution)
 
     Attributes
     ----------
@@ -95,7 +96,7 @@ class MAIC(PopulationAdjustmentMethod):
         ci_level: float = 0.95,
         random_state: Optional[int] = None,
         max_iter: int = 1000,
-        tol: float = 1e-6
+        tol: float = 1e-12
     ):
         super().__init__(method=method, ci_level=ci_level, random_state=random_state)
 
