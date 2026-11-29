@@ -44,7 +44,8 @@ class MAIC(PopulationAdjustmentMethod):
     max_iter : int
         Maximum iterations for optimization (default: 1000)
     tol : float
-        Convergence tolerance (default: 1e-6)
+        Convergence tolerance (default: 1e-12; 1e-6 left weights up to ~1e-6
+        relative from the exact solution)
 
     Attributes
     ----------
@@ -95,7 +96,7 @@ class MAIC(PopulationAdjustmentMethod):
         ci_level: float = 0.95,
         random_state: Optional[int] = None,
         max_iter: int = 1000,
-        tol: float = 1e-6
+        tol: float = 1e-12
     ):
         super().__init__(method=method, ci_level=ci_level, random_state=random_state)
 
@@ -152,7 +153,23 @@ class MAIC(PopulationAdjustmentMethod):
 
         # Extract covariate matrices
         X_ipd = ipd_data[covariates].values
-        X_target = aggregate_data[covariates].values.flatten()
+        X_target = aggregate_data[covariates].iloc[[0]].values.astype(float).flatten()
+
+        # Exponential-tilting weights can only reproduce a target mean that lies strictly
+        # inside the range of the IPD; otherwise no solution exists (no overlap).
+        x_min = X_ipd.min(axis=0)
+        x_max = X_ipd.max(axis=0)
+        outside = [c for c, t, lo, hi in zip(covariates, X_target, x_min, x_max)
+                   if not lo < t < hi]
+        if outside:
+            raise ValueError(
+                f"No overlap: target mean of {outside} lies outside the range of the IPD; "
+                "MAIC weights do not exist"
+            )
+
+        # Kept for the bootstrap, which must re-balance every resample to the same target
+        self._covariates = list(covariates)
+        self._X_target = X_target
 
         # Standardize covariates for numerical stability
         scaler = StandardScaler()
@@ -164,6 +181,12 @@ class MAIC(PopulationAdjustmentMethod):
             self.weights_, self.beta_ = self._estimate_weights_frequentist(
                 X_ipd_scaled, X_target_scaled
             )
+            if (self.weighting_method == 'standard' and
+                    self._balance_residual(X_ipd_scaled, X_target_scaled, self.weights_) > self.BALANCE_TOL):
+                raise ValueError(
+                    "No overlap: the target means lie outside the convex hull of the IPD "
+                    "covariates; MAIC weights do not exist"
+                )
         else:  # Bayesian
             self.weights_, self.beta_ = self._estimate_weights_bayesian(
                 X_ipd_scaled, X_target_scaled
@@ -194,6 +217,14 @@ class MAIC(PopulationAdjustmentMethod):
         self._result = self.result_
 
         return self.result_
+
+    # Largest acceptable |weighted mean - target| on the standardised scale
+    BALANCE_TOL = 1e-5
+
+    @staticmethod
+    def _balance_residual(X: np.ndarray, target: np.ndarray, weights: np.ndarray) -> float:
+        w = weights / np.sum(weights)
+        return float(np.max(np.abs(w @ X - target)))
 
     def _estimate_weights_frequentist(
         self,
@@ -530,18 +561,16 @@ class MAIC(PopulationAdjustmentMethod):
         n = len(ipd_data)
         boot_effects = []
 
-        # Get covariates used in weighting
-        covariates = [col for col in ipd_data.columns
-                     if col not in [outcome, treatment]]
+        # Covariates and target stored during fit (not every non-outcome column:
+        # an ID or other extra column must not enter the weighting)
+        covariates = self._covariates
 
-        # Get target statistics (stored during fit)
+        # One fixed standardisation for the target and every resample, so each
+        # bootstrap replicate is balanced to the same target means
         X_ipd = ipd_data[covariates].values
         scaler = StandardScaler()
-        X_ipd_scaled = scaler.fit_transform(X_ipd)
-
-        # Reconstruct target from current weights
-        w_norm = self.weights_ / np.sum(self.weights_)
-        X_target_scaled = np.sum(X_ipd_scaled * w_norm[:, np.newaxis], axis=0)
+        scaler.fit(X_ipd)
+        X_target_scaled = scaler.transform(self._X_target.reshape(1, -1)).flatten()
 
         for _ in range(n_bootstrap):
             # Resample IPD data with replacement
@@ -551,12 +580,20 @@ class MAIC(PopulationAdjustmentMethod):
             try:
                 # Re-estimate weights on bootstrap sample
                 X_boot = boot_data[covariates].values
-                X_boot_scaled = scaler.fit_transform(X_boot)
+                X_boot_scaled = scaler.transform(X_boot)
 
                 # Use same weighting method
-                boot_weights, _ = self._estimate_weights_frequentist(
-                    X_boot_scaled, X_target_scaled
-                )
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore')
+                    boot_weights, _ = self._estimate_weights_frequentist(
+                        X_boot_scaled, X_target_scaled
+                    )
+
+                # No weights exist when the target lies outside the convex hull of the
+                # resample; the optimiser then stops short of the target. Such resamples
+                # are skipped instead of entering the SE with unbalanced weights.
+                if self._balance_residual(X_boot_scaled, X_target_scaled, boot_weights) > self.BALANCE_TOL:
+                    continue
 
                 # Calculate effect with bootstrap weights
                 y_boot = boot_data[outcome].values

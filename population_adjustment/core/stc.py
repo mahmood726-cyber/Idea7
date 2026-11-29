@@ -253,10 +253,14 @@ class STC(PopulationAdjustmentMethod):
 
         # Fit appropriate model
         if self.outcome_model_type == 'logistic' or outcome_type == 'binary':
+            # Unpenalised maximum likelihood, as in TSD 18 outcome regression
+            # (scikit-learn's default is an L2 ridge penalty with C = 1).
             model = LogisticRegression(
+                penalty=None,
                 random_state=self.random_state,
-                max_iter=1000,
-                solver='lbfgs'
+                max_iter=10000,
+                tol=1e-12,
+                solver='newton-cg'
             )
         elif self.outcome_model_type == 'linear' or outcome_type == 'continuous':
             model = LinearRegression()
