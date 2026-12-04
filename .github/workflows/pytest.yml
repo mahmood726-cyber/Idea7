@@ -1,0 +1,27 @@
+name: pytest
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        # pymc/pytensor are imported lazily by the Bayesian paths only, which no test uses.
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy scipy pandas scikit-learn statsmodels matplotlib seaborn pytest pytest-cov
+      - name: R-reference and validation-fix tests
+        run: python -m pytest -q -rfE tests/test_b4_r_reference.py tests/test_validation_fixes.py
+      - name: Full test suite
+        # Runs even if the step above failed. tests/test_correctness.py does not collect
+        # (pre-existing: it imports IOW, which the package does not export), so this step
+        # is expected to fail until that is fixed; the other files still run and report.
+        if: always()
+        run: python -m pytest -q -rfE --continue-on-collection-errors
