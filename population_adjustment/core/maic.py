@@ -181,7 +181,7 @@ class MAIC(PopulationAdjustmentMethod):
             self.weights_, self.beta_ = self._estimate_weights_frequentist(
                 X_ipd_scaled, X_target_scaled
             )
-            if (self.weighting_method == 'standard' and
+            if (self.weighting_method in ('standard', 'calibration') and
                     self._balance_residual(X_ipd_scaled, X_target_scaled, self.weights_) > self.BALANCE_TOL):
                 raise ValueError(
                     "No overlap: the target means lie outside the convex hull of the IPD "
@@ -220,6 +220,9 @@ class MAIC(PopulationAdjustmentMethod):
 
     # Largest acceptable |weighted mean - target| on the standardised scale
     BALANCE_TOL = 1e-5
+
+    # Lower bound for calibration weights (mean weight 1); the original code's 0.1
+    CALIBRATION_FLOOR = 0.1
 
     @staticmethod
     def _balance_residual(X: np.ndarray, target: np.ndarray, weights: np.ndarray) -> float:
@@ -299,8 +302,9 @@ class MAIC(PopulationAdjustmentMethod):
             beta = self._entropy_balancing(X_ipd, X_target)
 
         else:  # calibration
-            # Calibration weighting
-            beta = self._calibration_weighting(X_ipd, X_target)
+            # Linear calibration gives the weights directly. They are not of the
+            # exponential form exp(-X beta), so they must not be passed through it.
+            return self._calibration_weighting(X_ipd, X_target)
 
         # Calculate final weights
         log_weights = -X_ipd @ beta
@@ -352,38 +356,76 @@ class MAIC(PopulationAdjustmentMethod):
         self,
         X_ipd: np.ndarray,
         X_target: np.ndarray
-    ) -> np.ndarray:
+    ) -> Tuple[np.ndarray, np.ndarray]:
         """
-        Calibration weighting (linear regression approach).
+        Truncated linear calibration of uniform design weights (Deville and
+        Sarndal 1992, chi-square distance with a lower bound).
 
-        Uses linear calibration to match moments.
+        Minimises sum((w_i - 1)^2) subject to sum(w) = n, weighted covariate means
+        equal to the target means exactly, and w_i >= CALIBRATION_FLOOR. The
+        solution is w_i = max(floor, 1 + z_i' lam), z_i = (1, x_i). When no bound
+        binds this is plain linear (GREG) calibration, w = 1 + Z lam with
+        Z'Z lam = n (1, target) - Z'1. lam is found by Newton's method with
+        backtracking on the convex dual. Works on any (not only centred) X, as
+        needed for bootstrap resamples standardised on the original IPD scale.
+
+        The previous code computed the linear weights, clipped them at 0.1 without
+        re-solving (which broke the balance), and returned -log(w/n), a length-n
+        vector that the caller multiplied by X (n x p): the shape error.
+
+        Returns
+        -------
+        Tuple[np.ndarray, np.ndarray]
+            weights (summing to n), calibration coefficients lam (length p + 1)
+
+        Raises
+        ------
+        ValueError
+            If no weights >= the floor reproduce the target means.
         """
         n = X_ipd.shape[0]
+        L = self.CALIBRATION_FLOOR
+        Z = np.hstack([np.ones((n, 1)), X_ipd])
+        b = n * np.concatenate([[1.0], np.asarray(X_target, float)])
+        u0 = L - 1.0  # kink of the dual: below it the weight sits on the floor
 
-        # Start with equal weights
-        base_weights = np.ones(n) / n
+        def weights_of(lam):
+            return np.maximum(L, 1.0 + Z @ lam)
 
-        # Calculate initial weighted means
-        initial_means = X_ipd.T @ base_weights
+        def dual(lam):
+            u = Z @ lam
+            psi = np.where(u >= u0, 0.5 * (1.0 + u) ** 2, L * u + 0.5 * L ** 2 - L * u0)
+            return np.sum(psi) - lam @ b
 
-        # Calibration adjustment
-        diff = X_target - initial_means
+        # Start from the plain linear solution
+        lam = np.linalg.solve(Z.T @ Z, b - Z.sum(axis=0))
+        scale = max(1.0, np.max(np.abs(b)))
+        for _ in range(200):
+            w = weights_of(lam)
+            grad = Z.T @ w - b
+            if np.max(np.abs(grad)) <= 1e-12 * scale:
+                break
+            active = (1.0 + Z @ lam) > L
+            H = Z[active].T @ Z[active]
+            try:
+                step = np.linalg.solve(H, grad)
+            except np.linalg.LinAlgError:
+                step = np.linalg.lstsq(H, grad, rcond=None)[0]
+            d0 = dual(lam)
+            t = 1.0
+            while t > 1e-12 and dual(lam - t * step) > d0 - 1e-4 * t * (grad @ step):
+                t *= 0.5
+            lam = lam - t * step
 
-        # Use generalized regression estimator
-        Q = (X_ipd.T @ X_ipd) / n
-        Q_inv = np.linalg.pinv(Q)
+        w = weights_of(lam)
+        if np.max(np.abs(Z.T @ w - b)) > 1e-8 * scale:
+            raise ValueError(
+                "Calibration weighting cannot reach these target means with weights "
+                f">= {L} (relative to a mean weight of 1); the target is too far from "
+                "the IPD. Use weighting_method='standard'."
+            )
 
-        # Calculate adjustment factor
-        g = np.ones(n) + X_ipd @ Q_inv @ diff
-
-        # Ensure positive weights
-        g = np.maximum(g, 0.1)
-
-        # Calculate beta from g-weights
-        weights = g / np.sum(g) * n
-        beta = -np.log(weights / n)
-
-        return beta
+        return w, lam
 
     def _estimate_weights_bayesian(
         self,
